@@ -1,5 +1,6 @@
 
 #include "main.h"
+#include "cmsis_os.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
@@ -8,54 +9,80 @@
 ADC_HandleTypeDef hadc1;
 UART_HandleTypeDef huart2;
 
-/* Pin configuration */
-#define POT_PIN             GPIO_PIN_0
-#define POT_PORT            GPIOA
+/* RTOS task handles */
+static osThreadId_t heartbeatHandle;
+static osThreadId_t sensorHandle;
+static osThreadId_t alarmHandle;
 
-#define HEARTBEAT_PIN       GPIO_PIN_1
-#define HEARTBEAT_PORT      GPIOA
+/* UART mutex */
+static osMutexId_t uartMutex;
 
-#define BUZZER_PIN          GPIO_PIN_4
-#define BUZZER_PORT         GPIOA
+/* Shared sensor value */
+static volatile uint32_t g_pot_pct = 0;
 
-#define LD2_PIN             GPIO_PIN_5
-#define LD2_PORT            GPIOA
+/* Task attributes */
+static const osThreadAttr_t heartbeat_attr = {
+    .name = "Heartbeat",
+    .stack_size = 256 * 4,
+    .priority = osPriorityLow
+};
 
-#define RED_LED_PIN         GPIO_PIN_0
-#define RED_LED_PORT        GPIOC
+static const osThreadAttr_t sensor_attr = {
+    .name = "SensorMonitor",
+    .stack_size = 512 * 4,
+    .priority = osPriorityNormal
+};
 
-#define MUTE_LED_PIN        GPIO_PIN_1
-#define MUTE_LED_PORT       GPIOC
+static const osThreadAttr_t alarm_attr = {
+    .name = "Alarm",
+    .stack_size = 512 * 4,
+    .priority = osPriorityAboveNormal
+};
 
-#define BUTTON_PIN          GPIO_PIN_13
-#define BUTTON_PORT         GPIOC
-
-/* Variables */
-static uint32_t last_led_tick = 0;
-static uint32_t last_log_tick = 0;
-
-static uint8_t alarm_muted = 0;
-static GPIO_PinState previous_button = GPIO_PIN_RESET;
-
-static char uart_buf[120];
-
-/* Function declarations */
+/* Function prototypes */
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
-static void MX_ADC1_Init(void);
 static void MX_USART2_UART_Init(void);
-void Error_Handler(void);
+static void MX_ADC1_Init(void);
 
-/* Send message through UART */
+void HeartbeatTask(void *argument);
+void SensorMonitorTask(void *argument);
+void AlarmTask(void *argument);
+
+/* -----------------------------------------
+   UART PRINT FUNCTION WITH MUTEX
+   ----------------------------------------- */
 static void UART_Print(const char *message)
 {
-    HAL_UART_Transmit(&huart2,
-                      (uint8_t *)message,
-                      (uint16_t)strlen(message),
-                      HAL_MAX_DELAY);
+    if (uartMutex != NULL &&
+        osKernelGetState() == osKernelRunning)
+    {
+        if (osMutexAcquire(uartMutex, osWaitForever) == osOK)
+        {
+            HAL_UART_Transmit(
+                &huart2,
+                (uint8_t *)message,
+                (uint16_t)strlen(message),
+                HAL_MAX_DELAY
+            );
+
+            osMutexRelease(uartMutex);
+        }
+    }
+    else
+    {
+        HAL_UART_Transmit(
+            &huart2,
+            (uint8_t *)message,
+            (uint16_t)strlen(message),
+            HAL_MAX_DELAY
+        );
+    }
 }
 
-/* Read potentiometer */
+/* -----------------------------------------
+   READ POTENTIOMETER ADC
+   ----------------------------------------- */
 static uint16_t Read_Pot_Raw(void)
 {
     uint16_t value = 0;
@@ -73,24 +100,180 @@ static uint16_t Read_Pot_Raw(void)
     return value;
 }
 
-/* Blocking alarm pattern: 3 cycles */
-static void Run_Blocking_Alarm(void)
+/* -----------------------------------------
+   TASK 1: HEARTBEAT LED
+   LED1 PA1 NEVER STOPS BLINKING
+   ----------------------------------------- */
+void HeartbeatTask(void *argument)
 {
-    for (int i = 0; i < 3; i++)
+    (void)argument;
+
+    for (;;)
     {
-        HAL_GPIO_WritePin(BUZZER_PORT, BUZZER_PIN, GPIO_PIN_SET);
-        HAL_GPIO_WritePin(RED_LED_PORT, RED_LED_PIN, GPIO_PIN_SET);
+        HAL_GPIO_TogglePin(GPIOA, led1_Pin);
 
-        HAL_Delay(250);
-
-        HAL_GPIO_WritePin(BUZZER_PORT, BUZZER_PIN, GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(RED_LED_PORT, RED_LED_PIN, GPIO_PIN_RESET);
-
-        HAL_Delay(250);
+        osDelay(200);
     }
 }
 
-/* Main program */
+/* -----------------------------------------
+   TASK 2: SENSOR MONITOR
+   LOG EVERY 250 ms
+   ----------------------------------------- */
+void SensorMonitorTask(void *argument)
+{
+    (void)argument;
+
+    char buffer[100];
+
+    for (;;)
+    {
+        uint16_t raw = Read_Pot_Raw();
+
+        g_pot_pct = ((uint32_t)raw * 100U) / 4095U;
+
+        snprintf(
+            buffer,
+            sizeof(buffer),
+            "[SENSOR t=%lu ms] Pot: %lu%%\r\n",
+            (unsigned long)osKernelGetTickCount(),
+            (unsigned long)g_pot_pct
+        );
+
+        UART_Print(buffer);
+
+        /* Sensor logging continues during alarm */
+        osDelay(250);
+    }
+}
+
+/* -----------------------------------------
+   TASK 3: ALARM
+   THREE-BEEP SIREN PATTERN
+   ----------------------------------------- */
+void AlarmTask(void *argument)
+{
+    (void)argument;
+
+    uint8_t alarm_was_active = 0;
+
+    for (;;)
+    {
+        if (g_pot_pct > 70U)
+        {
+            if (alarm_was_active == 0)
+            {
+                UART_Print(
+                    "[ALARM] Threshold exceeded! Siren activated.\r\n"
+                );
+
+                alarm_was_active = 1;
+            }
+
+            /* Three-beep siren pattern */
+            for (int i = 0; i < 3; i++)
+            {
+                HAL_GPIO_WritePin(
+                    GPIOA,
+                    buzzer_Pin,
+                    GPIO_PIN_SET
+                );
+
+                HAL_GPIO_WritePin(
+                    GPIOC,
+                    rgb_red_Pin,
+                    GPIO_PIN_SET
+                );
+
+                osDelay(200);
+
+                HAL_GPIO_WritePin(
+                    GPIOA,
+                    buzzer_Pin,
+                    GPIO_PIN_RESET
+                );
+
+                HAL_GPIO_WritePin(
+                    GPIOC,
+                    rgb_red_Pin,
+                    GPIO_PIN_RESET
+                );
+
+                osDelay(200);
+            }
+
+            /* Short pause before repeating the siren */
+            osDelay(300);
+        }
+        else
+        {
+            HAL_GPIO_WritePin(
+                GPIOA,
+                buzzer_Pin,
+                GPIO_PIN_RESET
+            );
+
+            HAL_GPIO_WritePin(
+                GPIOC,
+                rgb_red_Pin,
+                GPIO_PIN_RESET
+            );
+
+            if (alarm_was_active == 1)
+            {
+                UART_Print(
+                    "[ALARM] Potentiometer normal. Alarm stopped.\r\n"
+                );
+
+                alarm_was_active = 0;
+            }
+
+            osDelay(50);
+        }
+    }
+}
+
+/* -----------------------------------------
+   CREATE MUTEX AND TASKS
+   ----------------------------------------- */
+static void App_RTOS_Init(void)
+{
+    uartMutex = osMutexNew(NULL);
+
+    if (uartMutex == NULL)
+    {
+        Error_Handler();
+    }
+
+    heartbeatHandle = osThreadNew(
+        HeartbeatTask,
+        NULL,
+        &heartbeat_attr
+    );
+
+    sensorHandle = osThreadNew(
+        SensorMonitorTask,
+        NULL,
+        &sensor_attr
+    );
+
+    alarmHandle = osThreadNew(
+        AlarmTask,
+        NULL,
+        &alarm_attr
+    );
+
+    if (heartbeatHandle == NULL ||
+        sensorHandle == NULL ||
+        alarmHandle == NULL)
+    {
+        Error_Handler();
+    }
+}
+
+/* -----------------------------------------
+   MAIN FUNCTION
+   ----------------------------------------- */
 int main(void)
 {
     HAL_Init();
@@ -101,98 +284,37 @@ int main(void)
     MX_USART2_UART_Init();
     MX_ADC1_Init();
 
-    UART_Print("\r\n");
-    UART_Print("========================================\r\n");
-    UART_Print(" TCE PHASE 4 DAY 2 - MILESTONE 1\r\n");
-    UART_Print(" BARE-METAL BASELINE\r\n");
-    UART_Print("========================================\r\n");
-    UART_Print("Potentiometer: PA0\r\n");
-    UART_Print("Turn potentiometer above 70% for alarm\r\n");
-    UART_Print("Press B1 button to mute/unmute\r\n\r\n");
+    UART_Print(
+        "\r\n========================================\r\n"
+    );
 
-    previous_button = HAL_GPIO_ReadPin(BUTTON_PORT, BUTTON_PIN);
+    UART_Print(
+        "TCE PHASE 4 DAY 2 - MILESTONE 3\r\n"
+    );
+
+    UART_Print(
+        "FREERTOS MUTEX AND MULTITASKING\r\n"
+    );
+
+    UART_Print(
+        "========================================\r\n"
+    );
+
+    osKernelInitialize();
+
+    App_RTOS_Init();
+
+    osKernelStart();
 
     while (1)
     {
-        uint32_t now = HAL_GetTick();
-
-        /* 1. Read button and toggle mute */
-        GPIO_PinState current_button =
-            HAL_GPIO_ReadPin(BUTTON_PORT, BUTTON_PIN);
-
-        if ((current_button == GPIO_PIN_SET) &&
-            (previous_button == GPIO_PIN_RESET))
-        {
-            HAL_Delay(30);
-
-            if (HAL_GPIO_ReadPin(BUTTON_PORT, BUTTON_PIN) == GPIO_PIN_SET)
-            {
-                alarm_muted ^= 1U;
-
-                HAL_GPIO_WritePin(
-                    MUTE_LED_PORT,
-                    MUTE_LED_PIN,
-                    alarm_muted ? GPIO_PIN_SET : GPIO_PIN_RESET
-                );
-
-                if (alarm_muted)
-                {
-                    UART_Print("[BUTTON] Alarm MUTED\r\n");
-                }
-                else
-                {
-                    UART_Print("[BUTTON] Alarm UNMUTED\r\n");
-                }
-            }
-        }
-
-        previous_button = current_button;
-
-        /* 2. Heartbeat LEDs: toggle every 200 ms */
-        if ((now - last_led_tick) >= 200U)
-        {
-            last_led_tick = now;
-
-            HAL_GPIO_TogglePin(HEARTBEAT_PORT, HEARTBEAT_PIN);
-            HAL_GPIO_TogglePin(LD2_PORT, LD2_PIN);
-        }
-
-        /* 3. Read potentiometer every 500 ms */
-        if ((now - last_log_tick) >= 500U)
-        {
-            last_log_tick = now;
-
-            uint16_t raw = Read_Pot_Raw();
-
-            uint32_t percentage =
-                ((uint32_t)raw * 100U) / 4095U;
-
-            snprintf(
-                uart_buf,
-                sizeof(uart_buf),
-                "[BAREMETAL t=%lu ms] Pot: %lu%% | Muted: %u\r\n",
-                (unsigned long)now,
-                (unsigned long)percentage,
-                (unsigned int)alarm_muted
-            );
-
-            UART_Print(uart_buf);
-
-            /* 4. Alarm condition */
-            if ((percentage > 70U) && (alarm_muted == 0U))
-            {
-                UART_Print("[ALARM] Triggered!\r\n");
-                UART_Print("Buzzer and RED LED ON/OFF\r\n");
-
-                Run_Blocking_Alarm();
-
-                UART_Print("[ALARM] Completed\r\n");
-            }
-        }
     }
 }
 
-/* System clock: 84 MHz using HSI */
+/* -----------------------------------------
+   SYSTEM CLOCK CONFIGURATION
+   84 MHz
+   ----------------------------------------- */
 void SystemClock_Config(void)
 {
     RCC_OscInitTypeDef RCC_OscInitStruct = {0};
@@ -233,20 +355,23 @@ void SystemClock_Config(void)
     RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
 
     if (HAL_RCC_ClockConfig(
-            &RCC_ClkInitStruct,
-            FLASH_LATENCY_2) != HAL_OK)
+        &RCC_ClkInitStruct,
+        FLASH_LATENCY_2
+    ) != HAL_OK)
     {
         Error_Handler();
     }
 }
 
-/* ADC1 initialization: PA0 */
+/* -----------------------------------------
+   ADC1 INITIALIZATION
+   PA0 - ADC CHANNEL 0
+   ----------------------------------------- */
 static void MX_ADC1_Init(void)
 {
     ADC_ChannelConfTypeDef sConfig = {0};
 
     hadc1.Instance = ADC1;
-
     hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
     hadc1.Init.Resolution = ADC_RESOLUTION_12B;
     hadc1.Init.ScanConvMode = DISABLE;
@@ -275,11 +400,13 @@ static void MX_ADC1_Init(void)
     }
 }
 
-/* USART2 initialization: 115200 baud */
+/* -----------------------------------------
+   USART2 INITIALIZATION
+   115200 BAUD
+   ----------------------------------------- */
 static void MX_USART2_UART_Init(void)
 {
     huart2.Instance = USART2;
-
     huart2.Init.BaudRate = 115200;
     huart2.Init.WordLength = UART_WORDLENGTH_8B;
     huart2.Init.StopBits = UART_STOPBITS_1;
@@ -294,65 +421,70 @@ static void MX_USART2_UART_Init(void)
     }
 }
 
-/* GPIO initialization */
+/* -----------------------------------------
+   GPIO INITIALIZATION
+   ----------------------------------------- */
 static void MX_GPIO_Init(void)
 {
     GPIO_InitTypeDef GPIO_InitStruct = {0};
 
-    __HAL_RCC_GPIOA_CLK_ENABLE();
-    __HAL_RCC_GPIOB_CLK_ENABLE();
     __HAL_RCC_GPIOC_CLK_ENABLE();
     __HAL_RCC_GPIOH_CLK_ENABLE();
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
 
-    /* Set initial output levels */
-    HAL_GPIO_WritePin(
-        GPIOA,
-        HEARTBEAT_PIN | BUZZER_PIN | LD2_PIN,
-        GPIO_PIN_RESET
-    );
-
+    /* Initial output states */
     HAL_GPIO_WritePin(
         GPIOC,
-        RED_LED_PIN | MUTE_LED_PIN,
+        rgb_red_Pin | led4_Pin,
         GPIO_PIN_RESET
     );
 
-    /* PA0: ADC input */
-    GPIO_InitStruct.Pin = POT_PIN;
+    HAL_GPIO_WritePin(
+        GPIOA,
+        led1_Pin | buzzer_Pin,
+        GPIO_PIN_RESET
+    );
+
+    /* PA0 - potentiometer ADC input */
+    GPIO_InitStruct.Pin = GPIO_PIN_0;
     GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
-    HAL_GPIO_Init(POT_PORT, &GPIO_InitStruct);
-
-    /* PA1, PA4, PA5: outputs */
-    GPIO_InitStruct.Pin =
-        HEARTBEAT_PIN | BUZZER_PIN | LD2_PIN;
-    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-    GPIO_InitStruct.Pull = GPIO_NOPULL;
-    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-    /* PC0, PC1: outputs */
-    GPIO_InitStruct.Pin = RED_LED_PIN | MUTE_LED_PIN;
+    /* PC13 external interrupt */
+    GPIO_InitStruct.Pin = GPIO_PIN_13;
+    GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+
+    /* Red LED and LED4 outputs */
+    GPIO_InitStruct.Pin = rgb_red_Pin | led4_Pin;
     GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
     GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
     HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-    /* PC13: onboard B1 button, active HIGH */
-    GPIO_InitStruct.Pin = BUTTON_PIN;
-    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    /* LED1 and buzzer outputs */
+    GPIO_InitStruct.Pin = led1_Pin | buzzer_Pin;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
-    HAL_GPIO_Init(BUTTON_PORT, &GPIO_InitStruct);
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    HAL_NVIC_SetPriority(EXTI15_10_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
 }
 
-/* Error handler */
+/* -----------------------------------------
+   HAL ERROR HANDLER
+   ----------------------------------------- */
 void Error_Handler(void)
 {
     __disable_irq();
 
     while (1)
     {
-        /* Stop here if a HAL initialization error occurs */
     }
 }
 
